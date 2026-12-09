@@ -4,11 +4,16 @@ import asyncio
 import logging
 import aiohttp
 from aiohttp import web
+import pyrogram.utils
 from pyrogram import Client, idle
 from pyrogram.handlers import MessageHandler, RawUpdateHandler
 from pyrogram.types import Message
 from pyrogram.raw.types import UpdateNewChannelMessage, UpdateEditChannelMessage
 from pyrogram.errors import FloodWait, RPCError
+
+# Fix Pyrogram 2.0.106 Peer ID limit for modern 10-digit Telegram channel IDs
+pyrogram.utils.MIN_CHANNEL_ID = -1009999999999
+pyrogram.utils.MIN_CHAT_ID = -999999999999
 
 # Enable standard Python logging
 logging.basicConfig(
@@ -37,7 +42,8 @@ SESSIONS_RAW = os.getenv("SESSIONS_JSON", "{}")
 SESSIONS = json.loads(SESSIONS_RAW)
 
 clients = {}
-seen_message_ids = {}  # Bounded ordered set of (chat_id, message_id) tuples
+seen_message_ids = {}
+active_polled_chats = set()
 
 for account_id, session_str in SESSIONS.items():
     clients[account_id] = Client(
@@ -54,7 +60,6 @@ async def dispatch_payload_to_n8n(message_id: int, sender_id: str, sender_name: 
         return
     seen_message_ids[seen_key] = True
 
-    # Evict only the oldest entry to keep memory bounded without re-triggering recent posts
     if len(seen_message_ids) > 2000:
         seen_message_ids.pop(next(iter(seen_message_ids)))
 
@@ -81,7 +86,6 @@ async def dispatch_payload_to_n8n(message_id: int, sender_id: str, sender_name: 
     except Exception as e:
         logger.error(f"[ERROR] Failed to forward payload to n8n: {e}")
 
-# High-Level Pyrogram Message Handler
 async def handle_incoming(c: Client, message: Message):
     if TARGET_CHAT_IDS and message.chat.id not in TARGET_CHAT_IDS:
         return
@@ -106,18 +110,15 @@ async def handle_incoming(c: Client, message: Message):
         reply_to_id=message.reply_to_message.id if message.reply_to_message else None
     )
 
-# Raw MTProto Update Handler
 async def handle_raw_update(client: Client, update, users, chats):
     if isinstance(update, (UpdateNewChannelMessage, UpdateEditChannelMessage)):
         logger.info(f"[RAW MTPROTO] {client.name} detected raw channel update: {type(update).__name__}")
 
-# Active Background Multi-Channel Poller
 async def channel_poller_task():
-    logger.info(f"Starting background polling loop for {len(TARGET_CHAT_IDS)} channel(s): {TARGET_CHAT_IDS}")
     primary_client = clients.get("ACC_01") or list(clients.values())[0]
+    logger.info(f"Starting background polling loop for resolved chat(s): {list(active_polled_chats)}")
 
-    # Warm-up phase: Pre-cache recent IDs for every channel to avoid re-sending old posts on boot
-    for chat_id in TARGET_CHAT_IDS:
+    for chat_id in list(active_polled_chats):
         try:
             count = 0
             async for message in primary_client.get_chat_history(chat_id, limit=10):
@@ -128,7 +129,7 @@ async def channel_poller_task():
             logger.warning(f"[POLLER WARM-UP FAILED] Chat {chat_id}: {e}")
 
     while True:
-        for chat_id in TARGET_CHAT_IDS:
+        for chat_id in list(active_polled_chats):
             try:
                 async for message in primary_client.get_chat_history(chat_id, limit=5):
                     if (chat_id, message.id) not in seen_message_ids:
@@ -159,12 +160,28 @@ async def channel_poller_task():
             except Exception as e:
                 logger.error(f"[POLLER UNEXPECTED ERROR] Chat {chat_id}: {e}")
 
-            if len(TARGET_CHAT_IDS) > 1:
+            if len(active_polled_chats) > 1:
                 await asyncio.sleep(0.5)
 
         await asyncio.sleep(3)
 
-# Manual Test Trigger Endpoint
+# Diagnostic route: list all groups/channels ACC_01 actually has access to
+async def list_chats_handler(request):
+    primary_client = clients.get("ACC_01") or list(clients.values())[0]
+    found = []
+    try:
+        async for dialog in primary_client.get_dialogs():
+            if dialog.chat.type.name in ("CHANNEL", "SUPERGROUP", "GROUP"):
+                found.append({
+                    "chat_id": dialog.chat.id,
+                    "title": dialog.chat.title,
+                    "type": dialog.chat.type.name,
+                    "username": dialog.chat.username
+                })
+        return web.json_response({"account": primary_client.name, "chats": found})
+    except Exception as e:
+        return web.json_response({"status": "error", "message": str(e)}, status=500)
+
 async def test_trigger_handler(request):
     if not N8N_WEBHOOK_URL:
         return web.json_response({"status": "error", "message": "N8N_WEBHOOK_URL is empty"}, status=400)
@@ -188,18 +205,16 @@ async def test_trigger_handler(request):
         logger.error(f"[TEST TRIGGER ERROR] {e}")
         return web.json_response({"status": "error", "message": str(e)}, status=500)
 
-# Health Check Handler
 async def health_check_handler(request):
     return web.json_response({
         "status": "ok",
         "service": "telegram-userbot-bridge",
         "loaded_accounts": list(clients.keys()),
         "target_chat_ids": TARGET_CHAT_IDS,
-        "target_group_id": DEFAULT_CHAT_ID,
+        "active_polled_chats": list(active_polled_chats),
         "webhook_configured": bool(N8N_WEBHOOK_URL)
     })
 
-# Outbound Reply Handler (Multi-Channel Aware)
 async def send_message_handler(request):
     try:
         data = await request.json()
@@ -241,12 +256,12 @@ async def main():
         logger.critical("[CRITICAL] No client sessions found in SESSIONS_JSON environment variable.")
         return
 
-    # Attach handlers to ALL clients
     for acc_id, client in clients.items():
         client.add_handler(MessageHandler(handle_incoming))
         client.add_handler(RawUpdateHandler(handle_raw_update))
 
-    # Start sessions and cache peers for every configured channel
+    primary_acc_id = "ACC_01" if "ACC_01" in clients else list(clients.keys())[0]
+
     for acc_id, client in clients.items():
         logger.info(f"Starting Pyrogram session for {acc_id}...")
         await client.start()
@@ -254,9 +269,11 @@ async def main():
         if TARGET_CHAT_IDS:
             remaining = set(TARGET_CHAT_IDS)
             try:
-                async for dialog in client.get_dialogs(limit=100):
+                async for dialog in client.get_dialogs():
                     if dialog.chat.id in remaining:
-                        logger.info(f"[{acc_id}] Channel '{dialog.chat.title}' ({dialog.chat.id}) found and cached!")
+                        logger.info(f"[{acc_id}] Chat '{dialog.chat.title}' ({dialog.chat.id}) found and cached!")
+                        if acc_id == primary_acc_id:
+                            active_polled_chats.add(dialog.chat.id)
                         remaining.remove(dialog.chat.id)
                         if not remaining:
                             break
@@ -264,20 +281,20 @@ async def main():
                 for missing_id in remaining:
                     try:
                         await client.get_chat(missing_id)
-                        logger.info(f"[{acc_id}] Channel {missing_id} cached via direct lookup.")
+                        logger.info(f"[{acc_id}] Chat {missing_id} cached via direct lookup.")
+                        if acc_id == primary_acc_id:
+                            active_polled_chats.add(missing_id)
                     except Exception as e:
-                        logger.warning(f"[{acc_id}] Could not resolve peer for channel {missing_id}: {e}")
+                        logger.warning(f"[{acc_id}] Could not resolve peer for {missing_id}: {e}")
             except Exception as e:
                 logger.warning(f"[{acc_id}] Dialog fetch failed: {e}")
 
-    # Start active background poller loop
     asyncio.create_task(channel_poller_task())
 
     app = web.Application()
-
-    # Registered routes
     app.router.add_get("/", health_check_handler)
     app.router.add_get("/healthz", health_check_handler)
+    app.router.add_get("/chats", list_chats_handler)
     app.router.add_get("/test-trigger", test_trigger_handler)
     app.router.add_post("/send", send_message_handler)
 
