@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import asyncio
 import logging
 import aiohttp
@@ -23,25 +24,42 @@ logger = logging.getLogger("telegram-bridge")
 
 API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 API_HASH = os.getenv("TELEGRAM_API_HASH", "")
-N8N_WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "")
+N8N_WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
-RAW_CHAT_IDS = os.getenv("TARGET_CHAT_IDS") or os.getenv("TARGET_GROUP_CHAT_ID", "0")
-TARGET_CHAT_IDS = [
-    int(cid.strip())
-    for cid in RAW_CHAT_IDS.split(",")
-    if cid.strip() and cid.strip() != "0"
-]
+RAW_CHAT_IDS = os.getenv("TARGET_CHAT_IDS") or os.getenv("TARGET_GROUP_CHAT_ID", "")
+TARGET_CHAT_IDS = []
+for raw_cid in RAW_CHAT_IDS.split(","):
+    cid_str = raw_cid.strip()
+    if cid_str and cid_str != "0":
+        try:
+            TARGET_CHAT_IDS.append(int(cid_str))
+        except ValueError:
+            logger.warning(f"[CONFIG] Ignoring invalid chat ID in TARGET_CHAT_IDS: '{cid_str}'")
+
 DEFAULT_CHAT_ID = TARGET_CHAT_IDS[0] if TARGET_CHAT_IDS else 0
 
-SESSIONS_RAW = os.getenv("SESSIONS_JSON", "{}")
-SESSIONS = json.loads(SESSIONS_RAW)
+try:
+    SESSIONS = json.loads(os.getenv("SESSIONS_JSON", "{}"))
+    if not isinstance(SESSIONS, dict):
+        logger.critical("[CONFIG] SESSIONS_JSON must be a JSON object mapping account IDs to session strings.")
+        SESSIONS = {}
+except json.JSONDecodeError as e:
+    logger.critical(f"[CONFIG] Failed to parse SESSIONS_JSON: {e}")
+    SESSIONS = {}
 
-clients = {}          # Healthy, started Pyrogram clients
-failed_accounts = {}  # Accounts that failed startup (e.g., 401 USER_DEACTIVATED)
-seen_message_ids = {}
+clients = {}                # Healthy, started Pyrogram clients
+failed_accounts = {}        # Accounts that failed startup (e.g., 401 USER_DEACTIVATED)
+seen_message_ids = {}       # (chat_id, message_id) -> True
+recent_outbound_texts = {}  # (chat_id, normalized_text) -> expiry unix timestamp
 active_polled_chats = set()
 primary_client = None
+
+
+def prune_outbound_cache(now: float):
+    expired = [k for k, exp in recent_outbound_texts.items() if exp <= now]
+    for k in expired:
+        recent_outbound_texts.pop(k, None)
 
 
 async def dispatch_payload_to_n8n(
@@ -56,12 +74,27 @@ async def dispatch_payload_to_n8n(
     seen_key = (chat_id, message_id)
     if seen_key in seen_message_ids:
         return
-    seen_message_ids[seen_key] = True
 
+    norm_text = (text or "").strip()
+    if not norm_text:
+        seen_message_ids[seen_key] = True
+        return
+
+    now = time.time()
+    prune_outbound_cache(now)
+
+    # Prevent race condition where Pyrogram captures our own /send reply before n8n stores its ID
+    outbound_key = (chat_id, norm_text)
+    if recent_outbound_texts.get(outbound_key, 0) > now:
+        seen_message_ids[seen_key] = True
+        logger.info(f"[SKIPPED SELF-ECHO] Ignored outbound Post ID {message_id} in Chat {chat_id}")
+        return
+
+    seen_message_ids[seen_key] = True
     if len(seen_message_ids) > 2000:
         seen_message_ids.pop(next(iter(seen_message_ids)))
 
-    logger.info(f"[CAPTURED] Post ID {message_id} from '{sender_name}' in Chat {chat_id}: '{text}'")
+    logger.info(f"[CAPTURED] Post ID {message_id} from '{sender_name}' in Chat {chat_id}: '{norm_text[:120]}'")
 
     if not N8N_WEBHOOK_URL:
         logger.error("[ERROR] N8N_WEBHOOK_URL environment variable is empty.")
@@ -71,7 +104,7 @@ async def dispatch_payload_to_n8n(
         "telegram_msg_id": message_id,
         "sender_user_id": sender_id,
         "sender_username": sender_name,
-        "text": text,
+        "text": norm_text,
         "reply_to_message_id": reply_to_id,
         "chat_id": chat_id,
         "handled_by_account": handler_acc
@@ -79,14 +112,18 @@ async def dispatch_payload_to_n8n(
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(N8N_WEBHOOK_URL, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            async with session.post(
+                N8N_WEBHOOK_URL,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
                 body_preview = (await resp.text())[:150]
                 if resp.status >= 400:
                     logger.error(f"[WEBHOOK FAILED] Status {resp.status} for msg {message_id}: {body_preview}")
                 else:
                     logger.info(f"[WEBHOOK SUCCESS] Sent msg {message_id} (Chat {chat_id}) to n8n (Status: {resp.status})")
     except Exception as e:
-        logger.error(f"[ERROR] Failed to forward payload to n8n: {e}")
+        logger.error(f"[ERROR] Failed to forward msg {message_id} to n8n: {type(e).__name__}: {e!r}")
 
 
 async def handle_incoming(c: Client, message: Message):
@@ -116,7 +153,7 @@ async def handle_incoming(c: Client, message: Message):
 
 async def handle_raw_update(client: Client, update, users, chats):
     if isinstance(update, (UpdateNewChannelMessage, UpdateEditChannelMessage)):
-        logger.info(f"[RAW MTPROTO] {client.name} detected raw channel update: {type(update).__name__}")
+        logger.debug(f"[RAW MTPROTO] {client.name} detected raw channel update: {type(update).__name__}")
 
 
 async def channel_poller_task():
@@ -134,7 +171,7 @@ async def channel_poller_task():
                 count += 1
             logger.info(f"[POLLER WARM-UP] Chat {chat_id}: pre-cached {count} existing message IDs.")
         except Exception as e:
-            logger.warning(f"[POLLER WARM-UP FAILED] Chat {chat_id}: {e}")
+            logger.warning(f"[POLLER WARM-UP FAILED] Chat {chat_id}: {type(e).__name__}: {e!r}")
 
     while True:
         for chat_id in list(active_polled_chats):
@@ -166,7 +203,7 @@ async def channel_poller_task():
             except RPCError as e:
                 logger.error(f"[POLLER RPC ERROR] Chat {chat_id}: {e}")
             except Exception as e:
-                logger.error(f"[POLLER UNEXPECTED ERROR] Chat {chat_id}: {e}")
+                logger.error(f"[POLLER UNEXPECTED ERROR] Chat {chat_id}: {type(e).__name__}: {e!r}")
 
             if len(active_polled_chats) > 1:
                 await asyncio.sleep(0.5)
@@ -189,15 +226,22 @@ async def list_chats_handler(request):
                 })
         return web.json_response({"account": primary_client.name, "chats": found})
     except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+        return web.json_response({"status": "error", "message": f"{type(e).__name__}: {e}"}, status=500)
 
 
 async def list_messages_handler(request):
     if not primary_client:
         return web.json_response({"status": "error", "message": "No active Telegram client"}, status=500)
+
     raw_chat_id = request.query.get("chat_id")
-    limit = min(int(request.query.get("limit", "15")), 30)
-    chat_id = int(raw_chat_id) if raw_chat_id else DEFAULT_CHAT_ID
+    try:
+        chat_id = int(raw_chat_id) if raw_chat_id else DEFAULT_CHAT_ID
+        limit = max(1, min(int(request.query.get("limit", "15")), 30))
+    except ValueError:
+        return web.json_response({"status": "error", "message": "Invalid chat_id or limit parameter"}, status=400)
+
+    if not chat_id:
+        return web.json_response({"status": "error", "message": "No target chat_id provided"}, status=400)
 
     messages = []
     try:
@@ -219,7 +263,7 @@ async def list_messages_handler(request):
             })
         return web.json_response({"chat_id": chat_id, "messages": messages})
     except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+        return web.json_response({"status": "error", "message": f"{type(e).__name__}: {e}"}, status=500)
 
 
 async def test_trigger_handler(request):
@@ -238,12 +282,16 @@ async def test_trigger_handler(request):
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(N8N_WEBHOOK_URL, json=dummy_payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            async with session.post(
+                N8N_WEBHOOK_URL,
+                json=dummy_payload,
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
                 logger.info(f"[TEST TRIGGER] Manual test sent to n8n. Status: {resp.status}")
                 return web.json_response({"status": "success", "n8n_http_status": resp.status})
     except Exception as e:
-        logger.error(f"[TEST TRIGGER ERROR] {e}")
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+        logger.error(f"[TEST TRIGGER ERROR] {type(e).__name__}: {e!r}")
+        return web.json_response({"status": "error", "message": f"{type(e).__name__}: {e}"}, status=500)
 
 
 async def health_check_handler(request):
@@ -259,16 +307,23 @@ async def health_check_handler(request):
 
 
 async def send_message_handler(request):
+    outbound_key = None
     try:
         data = await request.json()
         account_id = data.get("account_id")
-        text = data.get("text")
+        text = (data.get("text") or "").strip()
 
         raw_chat_id = data.get("chat_id")
-        chat_id = int(raw_chat_id) if raw_chat_id not in (None, "") else DEFAULT_CHAT_ID
+        try:
+            chat_id = int(raw_chat_id) if raw_chat_id not in (None, "") else DEFAULT_CHAT_ID
+        except (TypeError, ValueError):
+            return web.json_response({"status": "error", "message": f"Invalid chat_id: {raw_chat_id}"}, status=400)
 
         raw_reply_id = data.get("reply_to_id")
-        reply_to_id = int(raw_reply_id) if raw_reply_id not in (None, "") else None
+        try:
+            reply_to_id = int(raw_reply_id) if raw_reply_id not in (None, "") else None
+        except (TypeError, ValueError):
+            reply_to_id = None
 
         if not chat_id:
             return web.json_response({"status": "error", "message": "No target chat_id provided"}, status=400)
@@ -285,20 +340,34 @@ async def send_message_handler(request):
         if not client:
             return web.json_response({"status": "error", "message": f"Account {account_id} not loaded"}, status=400)
 
+        # Register text BEFORE sending so ACC_01's live handler skips the self-echo
+        outbound_key = (chat_id, text)
+        recent_outbound_texts[outbound_key] = time.time() + 25
+
         sent_msg = await client.send_message(
             chat_id=chat_id,
             text=text,
             reply_to_message_id=reply_to_id
         )
+        seen_message_ids[(chat_id, sent_msg.id)] = True
+
         return web.json_response({
             "status": "success",
             "telegram_msg_id": sent_msg.id,
             "chat_id": chat_id,
-            "account_id": account_id
+            "account_id": account_id,
+            "reply_to_id": reply_to_id
         })
+    except FloodWait as e:
+        if outbound_key:
+            recent_outbound_texts.pop(outbound_key, None)
+        logger.warning(f"[SEND FLOODWAIT] {e}")
+        return web.json_response({"status": "error", "message": f"Telegram FloodWait: retry in {e.value}s"}, status=429)
     except Exception as e:
-        logger.error(f"[ERROR] /send endpoint failed: {e}")
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+        if outbound_key:
+            recent_outbound_texts.pop(outbound_key, None)
+        logger.error(f"[ERROR] /send endpoint failed: {type(e).__name__}: {e!r}")
+        return web.json_response({"status": "error", "message": f"{type(e).__name__}: {e}"}, status=500)
 
 
 async def main():
@@ -330,8 +399,8 @@ async def main():
             if primary_client is None or acc_id == "ACC_01":
                 primary_client = client
         except Exception as e:
-            failed_accounts[acc_id] = str(e)
-            logger.error(f"[ACCOUNT FAILED] Skipping {acc_id}: {e}")
+            failed_accounts[acc_id] = f"{type(e).__name__}: {e}"
+            logger.error(f"[ACCOUNT FAILED] Skipping {acc_id}: {type(e).__name__}: {e}")
             continue
 
         if TARGET_CHAT_IDS:
