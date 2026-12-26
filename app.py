@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import socket
 import asyncio
 import logging
 import aiohttp
@@ -24,6 +25,7 @@ logger = logging.getLogger("telegram-bridge")
 
 API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 API_HASH = os.getenv("TELEGRAM_API_HASH", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 N8N_WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
@@ -83,7 +85,7 @@ async def dispatch_payload_to_n8n(
     now = time.time()
     prune_outbound_cache(now)
 
-    # Prevent race condition where Pyrogram captures our own /send reply before n8n stores its ID
+    # Prevent race condition where Pyrogram captures our own /send or /send-bot post before n8n stores its ID
     outbound_key = (chat_id, norm_text)
     if recent_outbound_texts.get(outbound_key, 0) > now:
         seen_message_ids[seen_key] = True
@@ -302,7 +304,8 @@ async def health_check_handler(request):
         "failed_accounts": failed_accounts,
         "target_chat_ids": TARGET_CHAT_IDS,
         "active_polled_chats": list(active_polled_chats),
-        "webhook_configured": bool(N8N_WEBHOOK_URL)
+        "webhook_configured": bool(N8N_WEBHOOK_URL),
+        "bot_token_configured": bool(TELEGRAM_BOT_TOKEN)
     })
 
 
@@ -368,6 +371,71 @@ async def send_message_handler(request):
             recent_outbound_texts.pop(outbound_key, None)
         logger.error(f"[ERROR] /send endpoint failed: {type(e).__name__}: {e!r}")
         return web.json_response({"status": "error", "message": f"{type(e).__name__}: {e}"}, status=500)
+
+
+async def send_bot_message_handler(request):
+    outbound_key = None
+    try:
+        data = await request.json()
+        token = (data.get("bot_token") or TELEGRAM_BOT_TOKEN or "").strip()
+        text = (data.get("text") or "").strip()
+        parse_mode = data.get("parse_mode")
+
+        raw_chat_id = data.get("chat_id")
+        try:
+            chat_id = int(raw_chat_id) if raw_chat_id not in (None, "") else DEFAULT_CHAT_ID
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": f"Invalid chat_id: {raw_chat_id}"}, status=400)
+
+        if not token:
+            return web.json_response(
+                {"ok": False, "error": "TELEGRAM_BOT_TOKEN is not configured on Render"},
+                status=400
+            )
+        if not chat_id or not text:
+            return web.json_response({"ok": False, "error": "chat_id and text are required"}, status=400)
+
+        tg_payload = {"chat_id": chat_id, "text": text}
+        if parse_mode:
+            tg_payload["parse_mode"] = parse_mode
+
+        # Pre-register bot post text so ACC_01 does not echo it back to telegram-inbound while n8n runs Init Reply Loop
+        outbound_key = (chat_id, text)
+        recent_outbound_texts[outbound_key] = time.time() + 25
+
+        # Force IPv4 so Telegram Bot API never hangs on dual-stack DNS
+        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with session.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json=tg_payload,
+                timeout=aiohttp.ClientTimeout(total=12)
+            ) as resp:
+                tg_data = await resp.json(content_type=None)
+                if resp.status >= 400 or not tg_data.get("ok"):
+                    recent_outbound_texts.pop(outbound_key, None)
+                    logger.error(f"[BOT SEND FAILED] Status {resp.status}: {tg_data}")
+                    return web.json_response(
+                        {"ok": False, "status": resp.status, "telegram_error": tg_data},
+                        status=resp.status
+                    )
+
+                msg_id = tg_data.get("result", {}).get("message_id")
+                if msg_id:
+                    seen_message_ids[(chat_id, msg_id)] = True
+
+                logger.info(f"[BOT SEND SUCCESS] Posted msg {msg_id} to Chat {chat_id}")
+                return web.json_response({
+                    "ok": True,
+                    "result": tg_data.get("result"),
+                    "telegram_msg_id": msg_id,
+                    "chat_id": chat_id
+                })
+    except Exception as e:
+        if outbound_key:
+            recent_outbound_texts.pop(outbound_key, None)
+        logger.error(f"[BOT SEND ERROR] {type(e).__name__}: {e!r}")
+        return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
 
 
 async def main():
@@ -441,6 +509,7 @@ async def main():
     app.router.add_get("/messages", list_messages_handler)
     app.router.add_get("/test-trigger", test_trigger_handler)
     app.router.add_post("/send", send_message_handler)
+    app.router.add_post("/send-bot", send_bot_message_handler)
 
     runner = web.AppRunner(app)
     await runner.setup()
